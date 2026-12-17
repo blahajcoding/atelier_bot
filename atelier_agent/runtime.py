@@ -30,8 +30,11 @@ TURN_TIMEOUT = 120
 REACTION_TIMEOUT = 30
 JOB_TIMEOUT = 30 * 60
 MAX_JOB_SUMMARY_CHARS = 6000
-# Workers draft whole files while thinking, so a single message can think far longer than a chat turn.
-MAX_JOB_THINKING_CHARS = 60_000
+# Workers draft whole files and plan complex builds (e.g. 3D scenes, shaders, layouts) while thinking.
+MAX_JOB_THINKING_CHARS = 200_000
+CHAT_THINKING_LEVEL = "low"
+WORKER_THINKING_LEVEL = "high"
+THINKING_LEVELS = frozenset({"off", "minimal", "low", "medium", "high", "xhigh", "max"})
 JOB_CANCELLED = "the job was cancelled"
 MAX_ASSISTANT_CHARS = 3500
 MAX_THINKING_CHARS = 12_000
@@ -50,14 +53,12 @@ _SUBSTANTIVE_RE = re.compile(r"[A-Za-z0-9]")
 # Built-in extensions stay loaded in pi 1.5.3 even with -ne (they are inline factories), so
 # -t is the only way to keep the Atelier tools as the active set. `builtin:codemode` is loaded
 # explicitly so sandboxed QuickJS tool-batching scripts are available alongside our tools.
-ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages,react,create_website,update_website_file,list_websites,read_website_file,publish_website,send_file,render_screenshot,start_coding_task,start_website_task,run_shell,codemode"
+ATELIER_TOOLS = "web_search,web_fetch,load_skill,remember,forget,recall_memory,search_messages,get_user_status,react,create_website,update_website_file,list_websites,read_website_file,publish_website,send_file,render_screenshot,start_coding_task,start_website_task,run_shell,codemode"
 # Coding workers write files in their own job workspace, can research/load skills, render static HTML/CSS screenshots, and batch those tools via codemode; they cannot run or install project code.
 WORKER_TOOLS = "list_files,read_file,write_file,edit_file,delete_file,web_search,web_fetch,load_skill,render_screenshot,codemode"
 BASE_FLAGS = [
     "--mode",
     "rpc",
-    "--thinking",
-    "low",
     "-nbt",
     "-ne",
     "-e",
@@ -68,8 +69,8 @@ BASE_FLAGS = [
     "--no-mcp",
     "--no-themes",
 ]
-PI_FLAGS = [*BASE_FLAGS, "-t", ATELIER_TOOLS]
-WORKER_FLAGS = [*BASE_FLAGS, "-t", WORKER_TOOLS]
+PI_FLAGS = [*BASE_FLAGS, "--thinking", CHAT_THINKING_LEVEL, "-t", ATELIER_TOOLS]
+WORKER_FLAGS = [*BASE_FLAGS, "--thinking", WORKER_THINKING_LEVEL, "-t", WORKER_TOOLS]
 STRIPPED_ENV = {"DISCORD_TOKEN", "ATELIER_API_KEY", "EXA_API_KEY", "CLOUDFLARE_API_TOKEN"}
 # Core's bundled punch extension starts an HTTP server and A2A listener unless told not to.
 FORCED_ENV = {"PUNCH_EMBEDDED_SERVER": "0", "PUNCH_A2A": "0", "PI_TELEMETRY": "0"}
@@ -193,6 +194,11 @@ def _max_global_overflow() -> int:
     if raw.isdigit() and int(raw) >= 1:
         return int(raw)
     return MAX_GLOBAL_OVERFLOW
+
+
+def _worker_thinking_level() -> str:
+    raw = os.environ.get("ATELIER_WORKER_THINKING", "").strip().lower()
+    return raw if raw in THINKING_LEVELS else WORKER_THINKING_LEVEL
 
 
 def _append_pi_log(label: str, line: str) -> None:
@@ -338,9 +344,15 @@ class AgentRuntime:
         env["ATELIER_JOB_DIR"] = str(work)
         skill_index = skills_prompt(load_skills(config.skill_dirs)) if config.skill_dirs else ""
         worker_system = WORKER_PROMPT + ("\n" + skill_index + "\n" if skill_index else "")
+        thinking = _worker_thinking_level()
+        worker_flags = (
+            WORKER_FLAGS
+            if thinking == WORKER_THINKING_LEVEL
+            else [*BASE_FLAGS, "--thinking", thinking, "-t", WORKER_TOOLS]
+        )
         args = [
             self.pi_bin,
-            *WORKER_FLAGS,
+            *worker_flags,
             "--provider",
             config.provider,
             "--model",

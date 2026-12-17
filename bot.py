@@ -293,7 +293,8 @@ def apply_healing(base_bytes: bytes, fmt: str = "gif") -> io.BytesIO:
 
 
 bot = discord.Bot(
-    intents=discord.Intents.default() | discord.Intents(message_content=True, members=True)
+    intents=discord.Intents.default()
+    | discord.Intents(message_content=True, members=True, presences=True)
 )
 
 

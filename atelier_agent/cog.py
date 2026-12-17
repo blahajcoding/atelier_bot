@@ -677,6 +677,15 @@ async def _run_turn(
         tz_name = None
 
     bot_id = _bot.user.id if _bot and _bot.user else None
+    guild = getattr(trigger, "guild", None)
+    if guild is not None and guild.id == _guild_id:
+        get_member = getattr(guild, "get_member", None)
+        resolve_member = get_member if callable(get_member) else (lambda _uid: None)
+        author_member = author if isinstance(author, discord.Member) else resolve_member(author.id)
+        _sync_member_presence(author_member)
+        for mentioned in getattr(trigger, "mentions", ()) or ():
+            member = mentioned if isinstance(mentioned, discord.Member) else resolve_member(mentioned.id)
+            _sync_member_presence(member)
     is_public = _is_public_channel(channel)
     turn_slot = _next_turn_slot(trigger.id)
     pending: list[PendingReaction] = []
@@ -1260,6 +1269,136 @@ def _sync_emojis_from_guild(guild: discord.Guild | None) -> None:
     )
 
 
+def _format_activity(activity) -> str | None:
+    if activity is None:
+        return None
+    if isinstance(activity, discord.CustomActivity):
+        emoji = str(activity.emoji).strip() if getattr(activity, "emoji", None) else ""
+        text = (getattr(activity, "name", None) or getattr(activity, "state", None) or "").strip()
+        combined = " ".join(part for part in (emoji, text) if part).strip()
+        return f'custom status: "{combined[:200]}"' if combined else None
+    if isinstance(activity, discord.Spotify):
+        title = (getattr(activity, "title", None) or "").strip()
+        artist = (getattr(activity, "artist", None) or "").strip()
+        album = (getattr(activity, "album", None) or "").strip()
+        if not title and not artist:
+            return "listening to Spotify"
+        out = f'listening to Spotify: "{title}"' if title else "listening to Spotify"
+        if artist:
+            out += f" by {artist}"
+        if album and album != title:
+            out += f" (album: {album})"
+        return out[:200]
+    if isinstance(activity, discord.Streaming):
+        name = (getattr(activity, "name", None) or "").strip()
+        game = (getattr(activity, "game", None) or "").strip()
+        platform = (getattr(activity, "platform", None) or "").strip()
+        out = f'streaming "{name}"' if name else "streaming"
+        extras = [
+            part
+            for part in (
+                f"playing {game}" if game else "",
+                f"on {platform}" if platform and platform != name else "",
+            )
+            if part
+        ]
+        if extras:
+            out += f" ({', '.join(extras)})"
+        return out[:200]
+    if isinstance(activity, discord.Game):
+        name = (getattr(activity, "name", None) or "").strip()
+        return f"playing {name[:200]}" if name else None
+
+    act_type = getattr(activity, "type", None)
+    name = (getattr(activity, "name", None) or "").strip()
+    details = (getattr(activity, "details", None) or "").strip()
+    state = (getattr(activity, "state", None) or "").strip()
+    if act_type == discord.ActivityType.custom:
+        emoji = str(getattr(activity, "emoji", None) or "").strip()
+        text = state or (name if name.lower() != "custom status" else "")
+        combined = " ".join(part for part in (emoji, text) if part).strip()
+        return f'custom status: "{combined[:200]}"' if combined else None
+
+    verb_map = {
+        discord.ActivityType.playing: "playing",
+        discord.ActivityType.listening: "listening to",
+        discord.ActivityType.watching: "watching",
+        discord.ActivityType.streaming: "streaming",
+        discord.ActivityType.competing: "competing in",
+    }
+    verb = verb_map.get(act_type, "")
+    head = f"{verb} {name}".strip() if name else ""
+    if not head:
+        head = details or state
+        details = "" if head == details else details
+        state = "" if head == state else state
+    if not head:
+        return None
+    if details and details != name:
+        head += f" - {details}"
+    if state and state not in (name, details):
+        head += f" ({state})"
+    return head[:200]
+
+
+def _format_member_activities(activities) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for activity in activities or ():
+        formatted = _format_activity(activity)
+        if formatted and formatted not in seen:
+            seen.add(formatted)
+            result.append(formatted)
+            if len(result) >= 5:
+                break
+    return result
+
+
+def _member_status_str(member) -> str:
+    raw = getattr(member, "status", None)
+    value = raw.value if hasattr(raw, "value") else raw
+    return str(value or "offline").strip().lower()
+
+
+def _sync_member_presence(member) -> None:
+    if member is None or store is None or getattr(member, "bot", False):
+        return
+    guild = getattr(member, "guild", None)
+    if guild is None or guild.id != _guild_id:
+        return
+    if store.opt_status(member.id) != "in":
+        return
+    if getattr(member, "status", None) is None and getattr(member, "activities", None) is None:
+        return
+    store.upsert_profile(member.id, _discord_name(member), member.name)
+    store.upsert_presence(
+        member.id,
+        guild.id,
+        _member_status_str(member),
+        _format_member_activities(getattr(member, "activities", None)),
+    )
+
+
+def _sync_presences_from_guild(guild: discord.Guild | None) -> None:
+    if guild is None or guild.id != _guild_id or store is None:
+        return
+    entries: list[tuple[int, str, list[str]]] = []
+    for member in getattr(guild, "members", ()) or ():
+        if getattr(member, "bot", False):
+            continue
+        if store.opt_status(member.id) != "in":
+            continue
+        store.upsert_profile(member.id, _discord_name(member), member.name)
+        entries.append(
+            (
+                member.id,
+                _member_status_str(member),
+                _format_member_activities(getattr(member, "activities", None)),
+            )
+        )
+    store.sync_presences(guild.id, entries)
+
+
 class _KeyModal(discord.ui.Modal):
     def __init__(self, title: str, key: str, label: str):
         super().__init__(title=title)
@@ -1388,9 +1527,20 @@ def setup(bot: discord.Bot) -> None:
             _reaper.start()
         guild = bot.get_guild(_guild_id)
         _sync_emojis_from_guild(guild)
+        _sync_presences_from_guild(guild)
         await _purge_non_public_channels(guild)
         _prewarm_runtime()
         await _report_interrupted_jobs()
+
+    @bot.listen("on_presence_update")
+    async def _on_presence_update(_before: discord.Member, after: discord.Member):
+        _sync_member_presence(after)
+
+    @bot.listen("on_member_remove")
+    async def _on_member_remove(member: discord.Member):
+        if member.guild.id != _guild_id:
+            return
+        store.delete_presence(member.id)
 
     @bot.listen("on_guild_emojis_update")
     async def _on_guild_emojis_update(guild: discord.Guild, _before, _after):
@@ -1682,6 +1832,9 @@ def setup(bot: discord.Bot) -> None:
     @agent_group.command(name="optin", description="Opt back in to Atelier's context")
     async def agent_optin(ctx: discord.ApplicationContext):
         store.set_opt(ctx.author.id, "in")
+        guild = getattr(ctx, "guild", None)
+        member = ctx.author if isinstance(ctx.author, discord.Member) else (guild.get_member(ctx.author.id) if guild else None)
+        _sync_member_presence(member)
         await ctx.respond(
             "you're in. your messages here are part of Atelier's context again.",
             ephemeral=True,

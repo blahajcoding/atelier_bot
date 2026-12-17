@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { checkFileLimits, decodeFileContent, MAX_DISCORD_FILE_BYTES, validateFileInput } from "./discord-files.ts";
 import { runRestrictedShell } from "./restricted-shell.ts";
 import { buildScreenshotToolResult, renderScreenshot } from "./screenshot-renderer.ts";
+import { ensureUserPresencesTable, queryUserStatus } from "./user-status.ts";
 import { DEFAULT_MAX_CHARS, MAX_MAX_CHARS, MIN_MAX_CHARS, fetchWebpage } from "./web-fetch.ts";
 import {
   isPublishConfigured,
@@ -35,6 +36,7 @@ db.exec("PRAGMA synchronous=NORMAL");
 db.exec(
   "CREATE TABLE IF NOT EXISTS user_profiles (user_id INTEGER PRIMARY KEY, display_name TEXT NOT NULL, username TEXT NOT NULL, updated_at INTEGER NOT NULL)",
 );
+ensureUserPresencesTable(db);
 db.exec(
   "CREATE TABLE IF NOT EXISTS pending_reactions (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, target_message_id INTEGER, emoji TEXT NOT NULL, created_at INTEGER NOT NULL, turn_slot TEXT NOT NULL DEFAULT '')",
 );
@@ -478,6 +480,25 @@ export default function (pi: ExtensionAPI) {
         })
         .join("\n");
       return text(truncate(out, 6000));
+    },
+  });
+
+  pi.registerTool({
+    name: "get_user_status",
+    label: "Get user status",
+    description:
+      "Read an opted-in server member's current Discord status (online/idle/dnd/offline) and activities (custom status, Spotify, games, streaming, watching)",
+    promptSnippet: "Read an opted-in member's current Discord status and activity",
+    parameters: Type.Object({
+      user_id: Type.Optional(
+        Type.String({ description: "Discord user id (preferred when known, e.g. from id:123)" }),
+      ),
+      query: Type.Optional(
+        Type.String({ description: "Display name or @username to search if user_id is not known" }),
+      ),
+    }),
+    async execute(_toolCallId, params) {
+      return text(truncate(queryUserStatus(db, guildId, { userId: params.user_id, query: params.query }), 4000));
     },
   });
 

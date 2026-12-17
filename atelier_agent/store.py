@@ -47,6 +47,14 @@ CREATE TABLE IF NOT EXISTS user_profiles (
   username TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS user_presences (
+  user_id INTEGER PRIMARY KEY,
+  guild_id INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  activities_json TEXT NOT NULL DEFAULT '[]',
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS user_presences_guild ON user_presences(guild_id, updated_at);
 CREATE TABLE IF NOT EXISTS user_summon_words (
   user_id INTEGER NOT NULL,
   word TEXT NOT NULL,
@@ -283,6 +291,7 @@ class Store:
                 self._db.execute("DELETE FROM memories WHERE author_id=?", (user_id,))
                 self._db.execute("DELETE FROM user_timezones WHERE user_id=?", (user_id,))
                 self._db.execute("DELETE FROM user_profiles WHERE user_id=?", (user_id,))
+                self._db.execute("DELETE FROM user_presences WHERE user_id=?", (user_id,))
                 self._db.execute("DELETE FROM user_summon_words WHERE user_id=?", (user_id,))
                 self._db.execute("DELETE FROM coding_jobs WHERE requester_id=?", (user_id,))
                 self._tz_cache.pop(user_id, None)
@@ -449,6 +458,73 @@ class Store:
                     self._profile_cache[uid] = profile
                     result[uid] = profile
         return result
+
+    def upsert_presence(
+        self, user_id: int, guild_id: int, status: str, activities: list[str]
+    ) -> None:
+        payload = json.dumps(activities, ensure_ascii=False)
+        now = int(time.time())
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT INTO user_presences(user_id, guild_id, status, activities_json, updated_at)"
+                " VALUES (?, ?, ?, ?, ?)"
+                " ON CONFLICT(user_id) DO UPDATE SET guild_id=excluded.guild_id,"
+                " status=excluded.status, activities_json=excluded.activities_json,"
+                " updated_at=excluded.updated_at",
+                (user_id, guild_id, status, payload, now),
+            )
+
+    def delete_presence(self, user_id: int) -> None:
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM user_presences WHERE user_id=?", (user_id,))
+
+    def sync_presences(
+        self, guild_id: int, entries: list[tuple[int, str, list[str]]]
+    ) -> None:
+        now = int(time.time())
+        keep_ids = {uid for uid, _, _ in entries}
+        with self._lock, self._db:
+            existing = {
+                int(row[0])
+                for row in self._db.execute(
+                    "SELECT user_id FROM user_presences WHERE guild_id=?", (guild_id,)
+                ).fetchall()
+            }
+            stale = existing - keep_ids
+            if stale:
+                placeholders = ",".join("?" for _ in stale)
+                self._db.execute(
+                    f"DELETE FROM user_presences WHERE guild_id=? AND user_id IN ({placeholders})",
+                    (guild_id, *stale),
+                )
+            if entries:
+                self._db.executemany(
+                    "INSERT INTO user_presences(user_id, guild_id, status, activities_json, updated_at)"
+                    " VALUES (?, ?, ?, ?, ?)"
+                    " ON CONFLICT(user_id) DO UPDATE SET guild_id=excluded.guild_id,"
+                    " status=excluded.status, activities_json=excluded.activities_json,"
+                    " updated_at=excluded.updated_at",
+                    [
+                        (uid, guild_id, status, json.dumps(acts, ensure_ascii=False), now)
+                        for uid, status, acts in entries
+                    ],
+                )
+
+    def get_presence(self, user_id: int) -> tuple[str, list[str], int] | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT status, activities_json, updated_at FROM user_presences WHERE user_id=?",
+                (user_id,),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            activities = json.loads(row[1])
+            if not isinstance(activities, list):
+                activities = []
+        except ValueError:
+            activities = []
+        return str(row[0]), [str(a) for a in activities], int(row[2])
 
     def get_summon_words(self, user_id: int) -> list[str]:
         with self._lock:
